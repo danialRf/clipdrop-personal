@@ -1,16 +1,25 @@
 import http from 'node:http'
-import https from 'node:https'
+import {isIP} from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
-import {randomBytes,createHmac} from 'node:crypto'
+import {randomBytes,createHash} from 'node:crypto'
 import {spawn} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 process.chdir(fileURLToPath(new URL('.',import.meta.url)))
 process.env.PATH='/usr/local/bin:/opt/homebrew/bin:'+process.env.PATH
 const key=()=>randomBytes(24).toString('hex')
-const secret=process.env.ACCESS_KEY
-if(!secret||secret.length<24)throw Error('Set ACCESS_KEY to at least 24 random characters')
-const sign=value=>createHmac('sha256',secret).update(value).digest('hex')
+const salt=key(),limits=new Map()
+function admit(req,count){
+ const forwarded=String(req.headers['x-forwarded-for']||'').split(',').pop().trim()
+ const ip=isIP(forwarded)?forwarded:req.socket.remoteAddress
+ const client=createHash('sha256').update(salt+ip).digest('hex')
+ const now=Date.now()
+ const previous=(limits.get(client)||[]).filter(t=>t>now-600000)
+ if(previous.length+count>6)return false
+ limits.set(client,previous.concat(Array(count).fill(now)))
+ return true
+}
+setInterval(()=>{for(const [id,times] of limits)if(times.at(-1)<Date.now()-600000)limits.delete(id)},60000).unref()
 const jobs=new Map(), queue=[]
 const tmp=fs.mkdtempSync(os.tmpdir()+'/clipdrop-'), MB=1024**2
 const remove=j=>{jobs.delete(j.id);fs.rmSync(j.dir,{recursive:true,force:true})}
@@ -47,7 +56,7 @@ function run(){
  const isX=j.video.startsWith('https://x.com/')
  const format=formatFor(j,isX)
  const sourceOptions=isX?['--use-extractors','twitter,twitter:broadcast','--playlist-items','1']:['--extractor-args','youtube:player_client=default,web_safari,android_vr']
- const p=active=spawn('yt-dlp',['--ignore-config','--no-cache-dir','--js-runtimes','node','--no-playlist','--match-filter','!is_live & duration <=? 10800','--max-filesize','500M','--retries','2','--socket-timeout','20','--newline','--no-simulate','--print','before_dl:%(title)j','--print','before_dl:dimensions=%(width)sx%(height)s','--progress','--progress-template','download:%(progress._percent_str)s',...sourceOptions,...format,'-o',j.dir+'/media.%(ext)s',j.video],{detached:true,env:{PATH:process.env.PATH,HOME:tmp,LANG:"C.UTF-8"}})
+ const p=active=spawn('yt-dlp',['--ignore-config','--no-cache-dir','--no-remote-components','--js-runtimes','node','--no-playlist','--match-filter','!is_live & duration <=? 10800','--max-filesize','500M','--retries','2','--socket-timeout','20','--newline','--no-simulate','--print','before_dl:%(title)j','--print','before_dl:dimensions=%(width)sx%(height)s','--progress','--progress-template','download:%(progress._percent_str)s',...sourceOptions,...format,'-o',j.dir+'/media.%(ext)s',j.video],{detached:true,env:{PATH:process.env.PATH,HOME:tmp,LANG:"C.UTF-8"}})
  let err=''
  p.on('error',()=>{err='start failed'})
  p.stderr.on('data',d=>err=(err+d).slice(-4096))
@@ -71,7 +80,7 @@ function run(){
  else {if(size>500*MB||/max.filesize|larger than|File is larger/i.test(err))j.error='Over 500 MB. Choose a lower quality.'
  j.error||=/confirm.*bot|not a bot/i.test(err)?'YouTube requires verification from this server. This download is unavailable.':/sign in|login required/i.test(err)?'This video requires sign-in.':/unavailable|private/i.test(err)?'This video is unavailable.':isX?'Could not load this X video. Check that the post contains a public video.':'Could not prepare this format. Try a shorter public video or another format.'
  fs.rmSync(j.dir,{force:true,recursive:true})}
- j.expires=Date.now()+900000
+ j.expires=Date.now()+(j.error?120000:900000)
  active=null;run()
  })
 }
@@ -82,25 +91,8 @@ const server=http.createServer(async(req,res)=>{
  res.setHeader('X-Content-Type-Options','nosniff')
  res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
  const send=(data,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(data))}
- if(req.url==='/health')return send({ok:true})
- if(req.url==='/login'&&req.method==='POST'&&req.headers['content-type']==='text/plain'){
-  try{
-   let input=''
-   for await(const data of req){input+=data;if(input.length>256)return send({},400)}
-   if(input!==secret)return send({},403)
-   const expires=String(Date.now()+2592000000)
-   res.setHeader('Set-Cookie','__Host-clip='+expires+'.'+sign(expires)+'; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax')
-   return send({ok:true})
-  }catch{return send({},400)}
- }
- const [,expiry,mac]=(req.headers.cookie||'').match(/(?:^|; *)__Host-clip=([0-9]+)[.]([a-f0-9]{64})(?:;|$)/)||[]
- const authorized=Number(expiry)>Date.now()&&mac===sign(expiry)
- if(!authorized&&req.url==='/'&&req.method==='GET'){
-  res.setHeader('Content-Type','text/html; charset=utf-8')
-  return res.end(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Clipdrop</title><style>body{background:#f7f8f4;font:16px system-ui;color:#191e1c;display:grid;place-items:center;min-height:90vh}form{background:white;border:1px solid #ddd;border-radius:20px;padding:28px;width:min(320px,74vw)}input,button{box-sizing:border-box;width:100%;padding:14px;border:1px solid #ccc;border-radius:10px;font:inherit;margin-top:12px}button{background:#191e1c;color:#bef363;cursor:pointer}</style><form><h1>Clipdrop</h1><label>Personal access key<input type="password" required autocomplete="current-password"></label><button>Open downloader</button><p role="alert"></p></form><script>document.querySelector('form').onsubmit=async e=>{e.preventDefault();try{if((await fetch('/login',{method:'POST',headers:{'Content-Type':'text/plain'},body:document.querySelector('input').value.trim()})).ok)location.replace('/');else document.querySelector('p').textContent='Check your access key.'}catch{document.querySelector('p').textContent='Try again shortly.'}}</script>`)
- }
- if(!authorized)return send({error:'Please sign in again.'},401)
- const path=req.url.slice(1)
+ if(req.headers.cookie?.includes('__Host-clip='))res.setHeader('Set-Cookie','__Host-clip=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax')
+ const path=req.url.split('?')[0].slice(1)
  if(path==='health')return send({service:'clipdrop'})
  if(req.method==='GET'&&!path){res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(fs.readFileSync('index.html'))}
  if(req.method==='POST'&&path==='jobs'){
@@ -112,7 +104,8 @@ const server=http.createServer(async(req,res)=>{
  if(!qualities.has(quality))return send({error:'Choose a supported video quality.'},400)
  if(!Array.isArray(links)||!links.length||links.length>5||!['mp4','mp3'].includes(ext))throw Error()
  const videos=[...new Set(links.map(videoURL))]
- if(jobs.size+videos.length>8||queue.length+videos.length>6)return send({error:'Queue full. Try again after earlier downloads expire.'},429)
+ if([...jobs.values()].filter(job=>!job.error).length+videos.length>8||queue.length+videos.length>6)return send({error:'Queue full. Try again after earlier downloads expire.'},429)
+ if(!admit(req,videos.length))return send({error:'Up to 6 videos per 10 minutes. Please try again later.'},429)
  const ids=videos.map(video=>{
  const id=key(),dir=tmp+'/'+id
  fs.mkdirSync(dir)
@@ -126,6 +119,8 @@ const server=http.createServer(async(req,res)=>{
  if(req.method!=='GET'||!j||Date.now()>j.expires)return send({error:'Link expired.'},404)
  if(type==='status'){const {title,status,size,ext,resolution,error,expires}=j;return send({title,status,size,ext,resolution,error,expires})}
  if(type!=='download'||!j.size)return send({},404)
+ if((j.transfers||0)>=4)return send({error:'Download limit reached.'},429)
+ j.transfers=(j.transfers||0)+1
  const name=encodeURIComponent(Array.from(j.title.replace(/[\\/\x00-\x1f]/g,'_')).slice(0,100).join('')).replace(/'/g,'%27')
  res.writeHead(200,{'Content-Type':j.ext==='mp4'?'video/mp4':'audio/mpeg','Content-Disposition':"attachment; filename*=UTF-8''"+name+'.'+j.ext,'Content-Length':j.size})
  const stream=fs.createReadStream(j.file);stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res)
