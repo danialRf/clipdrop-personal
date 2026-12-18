@@ -1,8 +1,9 @@
 # Clipdrop
-Private YouTube and X downloader for a Docker web service. Deploy render.yaml
-as a Render Blueprint using a dedicated repository. Keep the free plan and
-avoid paid upgrades. Retrieve ACCESS_KEY from Environment and enter it on
-the homepage. The full URL after login grants access so keep it private.
+Public downloader for YouTube and X. Open the homepage directly without
+a login or access key. Use the free Render Blueprint in render.yaml.
+Visitors share the server's queue and bandwidth. Each network address
+can submit six videos per ten minutes. Each temporary file can be
+downloaded up to four times. Anyone with the file link can download it.
 
 Use one instance. The app keeps jobs in memory and media in temporary
 storage. Save downloads within 15 minutes. A restart clears the queue.
